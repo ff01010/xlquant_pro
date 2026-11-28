@@ -1,0 +1,197 @@
+/* ============================================
+   Dashboard Page Styles
+   Title font + entrance animations are in styles/animations.css
+   ============================================ */
+
+.dashboard-container {
+  width: 100%;
+  min-height: 100vh;
+  height: 100vh;
+  display: flex;
+  flex-direction: row;
+  box-sizing: border-box;
+  overflow: hidden;
+  background-color: var(--color-bg-page);
+}
+
+/* Dashboard-specific scrollbar styling */
+.dashboard-container ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.dashboard-container ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dashboard-container ::-webkit-scrollbar-thumb {
+  background: var(--color-border-muted);
+  border-radius: 4px;
+}
+
+.dashboard-container ::-webkit-scrollbar-thumb:hover {
+  background: var(--color-border-muted);
+}
+
+/* === Monospace utility for financial data === */
+.dashboard-mono {
+  font-family: 'JetBrains Mono', 'Menlo', monospace;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+}
+
+/* === Feed list row === */
+.dashboard-feed-row {
+  border-radius: 8px;
+  transition: background-color 0.15s ease;
+  margin: 0 -8px;
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.dashboard-feed-row:hover {
+  background-color: var(--color-bg-hover);
+}
+
+/* === Table row hover === */
+.dashboard-table-row {
+  transition: background-color 0.15s ease;
+}
+.dashboard-table-row:hover {
+  background-color: var(--color-bg-hover);
+}
+
+/* === Source badge (publisher initial in colored square) === */
+.dashboard-source-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+  text-transform: uppercase;
+}
+
+/* === Index pill colored top accent === */
+.dashboard-index-pill {
+  position: relative;
+  overflow: hidden;
+}
+.dashboard-index-pill::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+}
+.dashboard-index-pill--up::before {
+  background: var(--color-profit);
+}
+.dashboard-index-pill--down::before {
+  background: var(--color-loss);
+}
+
+/* === Hot item left accent === */
+.dashboard-hot-accent {
+  position: relative;
+}
+.dashboard-hot-accent::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--color-accent-primary);
+}
+
+/* === Change cell colored bg === */
+.dashboard-change-up {
+  background: var(--color-profit-soft);
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+.dashboard-change-down {
+  background: var(--color-loss-soft);
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+/* === Glassmorphism card === */
+.dashboard-glass-card {
+  background: var(--color-bg-card);
+  backdrop-filter: blur(24px);
+  border: 1px solid var(--color-border-muted);
+  border-radius: 1.5rem;
+}
+.dashboard-glass-card:hover {
+  border-color: var(--color-border-default);
+}
+
+/* === Suggestion bubbles above chat input === */
+.dashboard-suggestion-bubbles {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding-bottom: 12px;
+  pointer-events: none;
+}
+.dashboard-suggestion-bubbles.visible {
+  pointer-events: auto;
+}
+.dashboard-suggestion-bubble {
+  white-space: nowrap;
+  padding: 6px 14px;
+  border-radius: 9999px;
+  border: 1px solid var(--color-border-muted);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.3s ease, transform 0.3s ease, background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+@keyframes dashboard-chip-enter {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.dashboard-suggestion-bubbles.visible .dashboard-suggestion-bubble {
+  opacity: 1;
+  transform: translateY(0);
+  animation: dashboard-chip-enter 0.3s ease both;
+}
+.dashboard-suggestion-bubble:hover,
+.dashboard-suggestion-bubble:active {
+  background: var(--color-bg-elevated);
+  border-color: var(--color-border-default);
+  color: var(--color-text-primary);
+  filter: brightness(1.2);
+}
+
+/* === Floating chat input === */
+.dashboard-floating-chat {
+  background: var(--color-bg-elevated);
+  backdrop-filter: blur(48px);
+  border: 1px solid var(--color-border-muted);
+  border-radius: 9999px;
+  box-shadow: 0 0 30px var(--color-accent-soft);
+  transition: all 0.3s;
+}
+.dashboard-floating-chat:focus-within {
+  border-color: var(--color-accent-overlay);
+  border-radius: 1rem;
+  box-shadow: 0 0 30px var(--color-accent-soft);
+}
+
+@media (max-width: 767px) {
+  .dashboard-container { height: auto; min-height: 100%; overflow-y: auto; }
+  .dashboard-floating-chat-wrapper { bottom: calc(var(--bottom-tab-height, 0px) + 8px) !important; }
+  .dashboard-suggestion-bubbles { display: none !important; }
+}

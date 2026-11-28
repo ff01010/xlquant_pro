@@ -1,0 +1,958 @@
+"""
+FastAPI application setup, initialization, and middleware configuration.
+
+This module contains:
+- Application lifespan management (startup/shutdown)
+- Global state initialization (agent_config, session_service, checkpointer)
+- Middleware setup (CORS, request ID)
+- Router registration
+"""
+
+# ============================================================================
+# Windows Event Loop Fix (must be before any async imports)
+# ============================================================================
+# On Windows, Python 3.8+ defaults to ProactorEventLoop, which is incompatible
+# with psycopg's async mode. Set WindowsSelectorEventLoopPolicy before any
+# async code runs to avoid "ProactorEventLoop" errors when opening connection pools.
+import sys
+import asyncio
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+# ============================================================================
+# Imports and Global Variables
+# ============================================================================
+import logging
+import os
+import certifi
+
+os.environ["SSL_CERT_FILE"] = certifi.where()
+os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
+
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
+
+from src.config.logging_config import configure_logging
+from src.config.settings import (
+    get_allowed_origins,
+)
+from src.observability import init_otel, init_otel_runtime, shutdown_otel_runtime
+from src.server.services.background_task_manager import BackgroundTaskManager
+from src.server.services.background_registry_store import BackgroundRegistryStore
+from src.server.utils.api import find_malformed_route_ids  # TEMP (malformed-id-diag)
+
+# Phase 1: install fork-safe class-level instrumentor patches BEFORE FastAPI(...)
+# is constructed. FastAPIInstrumentor patches the FastAPI class — must run
+# before any instance exists. No providers, no daemon threads here.
+#
+# Phase 2 (init_otel_runtime) runs in the lifespan startup below, AFTER any
+# fork performed by uvicorn --workers N. Daemon threads inside BatchSpanProcessor
+# / PeriodicExportingMetricReader do not survive fork(), so they must be
+# created per-worker.
+#
+# No-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset; wrapped in try/except
+# internally so a broken instrumentor cannot prevent server startup.
+_otel_enabled = init_otel()
+
+logger = logging.getLogger(__name__)
+INTERNAL_SERVER_ERROR_DETAIL = "Internal Server Error"
+
+# Global variables
+agent_config = None  # PTC Agent configuration (loaded from config files)
+session_service = None  # PTC Session service instance
+workspace_manager = None  # Workspace manager instance
+checkpointer = None  # PTC Agent LangGraph checkpointer for state persistence
+store = None  # LangGraph Store for cross-turn metadata persistence
+graph = None  # Most recently used LangGraph (for persistence snapshots)
+llm_service = None  # Generic one-shot LLM call wrapper (BYOK/OAuth-aware)
+
+# PID 1 process names that correctly reap orphaned subprocesses.
+# `docker-init` is Docker's bundled tini wrapper (what `init: true` in compose
+# launches when no explicit entrypoint uses tini); `podman-init` is the
+# equivalent shim rootless podman injects for `init: true` (catatonit under the
+# hood). Must be in the allowlist or this diagnostic logs a false "init: true
+# failed" warning on every startup of an otherwise-correctly-hardened container.
+_ACCEPTABLE_INIT_COMMS = ("tini", "docker-init", "catatonit", "dumb-init", "podman-init")
+
+
+def _log_container_hardening() -> None:
+    """Log PID 1 comm and cgroup PID limits so deploys catch missing tini."""
+    try:
+        with open("/proc/1/comm", encoding="utf-8", errors="replace") as f:
+            pid1 = f.read().strip()
+    except (FileNotFoundError, OSError):
+        return  # Not Linux (macOS dev, etc.) — skip silently
+
+    try:
+        with open("/sys/fs/cgroup/pids.max", encoding="utf-8", errors="replace") as f:
+            pids_max = f.read().strip()
+        with open("/sys/fs/cgroup/pids.current", encoding="utf-8", errors="replace") as f:
+            pids_current = f.read().strip()
+    except (FileNotFoundError, OSError):
+        pids_max = pids_current = "unknown"
+
+    logger.info(
+        f"Container hardening: PID 1 = {pid1!r}, "
+        f"pids.current = {pids_current}, pids.max = {pids_max}"
+    )
+    if pid1 not in _ACCEPTABLE_INIT_COMMS:
+        logger.warning(
+            f"PID 1 is {pid1!r}, not an init process. `init: true` in compose "
+            "may have silently failed — orphaned subprocesses will not be reaped. "
+            "Verify tini is installed in the image."
+        )
+
+
+# ============================================================================
+# Lifespan Context Manager
+# ============================================================================
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize resources when server starts, cleanup when stops."""
+    global agent_config, session_service, workspace_manager, checkpointer, store, llm_service
+
+    # Configure logging based on environment settings (first thing on startup)
+    configure_logging()
+
+    from src.server.auth.research_session import validate_research_auth_configuration
+
+    validate_research_auth_configuration()
+
+    # Phase 2 of the OTel bootstrap (see module-top init_otel comment). Runs
+    # per-worker so BatchSpanProcessor / PeriodicExportingMetricReader daemon
+    # threads are owned by the worker process, not a dead pre-fork parent.
+    init_otel_runtime()
+
+    # Container hardening diagnostics: confirm tini is PID 1 and log cgroup PID limit.
+    # If PID 1 is python (not tini), `init: true` in compose silently failed and
+    # orphaned browser subprocesses will accumulate until cgroup exhausts.
+    _log_container_hardening()
+
+    # Security warnings (one-time, startup only)
+    from src.config.env import HOST_MODE
+
+    if HOST_MODE == "oss":
+        logger.warning(
+            "HOST_MODE=oss: authentication is disabled. "
+            "All endpoints are accessible without a token. "
+            "Set HOST_MODE=platform for production use."
+        )
+    if os.getenv("BYOK_ENCRYPTION_KEY") == "langalpha-local-dev-encryption-key":
+        logger.warning(
+            "BYOK_ENCRYPTION_KEY is set to the default value from the repository. "
+            "User API keys are encrypted with a publicly known key. "
+            "Run `make config` or set a unique BYOK_ENCRYPTION_KEY."
+        )
+
+    # Initialize and open conversation database pool
+    from src.server.database.conversation import get_or_create_pool
+
+    conv_pool = get_or_create_pool()
+    # Extract connection details from pool
+    conninfo = conv_pool._conninfo if hasattr(conv_pool, "_conninfo") else "unknown"
+    try:
+        # Parse basic connection info (format: postgresql://user:pass@host:port/dbname?sslmode=...)
+        import re
+
+        match = re.search(r"@([^:]+):(\d+)/([^?]+)", conninfo)
+        if match:
+            db_host, db_port, db_name = match.groups()
+            await conv_pool.open()
+            # Validate pool is ready with a simple health check
+            async with conv_pool.connection() as conn:
+                await conn.execute("SELECT 1")
+            logger.info(f"Conversation DB: Connected to {db_host}:{db_port}/{db_name}")
+        else:
+            await conv_pool.open()
+            # Validate pool is ready with a simple health check
+            async with conv_pool.connection() as conn:
+                await conn.execute("SELECT 1")
+            logger.info("Conversation DB: Connected successfully")
+    except Exception as e:
+        if match:
+            logger.error(
+                f"Conversation DB: Failed to connect to {db_host}:{db_port}/{db_name} - {e}"
+            )
+        else:
+            logger.error(f"Conversation DB: Failed to connect - {e}")
+        raise
+
+    # Auto-provision local dev user when Supabase auth is disabled
+    from src.config.settings import HOST_MODE, LOCAL_DEV_USER_ID
+
+    if HOST_MODE == "oss":
+        from src.server.database.user import get_user, create_user_from_auth
+
+        # Only provision if name is missing or user doesn't exist
+        existing = await get_user(LOCAL_DEV_USER_ID)
+        if not existing or not existing.get("name"):
+            await create_user_from_auth(
+                user_id=LOCAL_DEV_USER_ID,
+                name="Local User",
+            )
+            logger.info(f"[auth] Local dev user provisioned: {LOCAL_DEV_USER_ID}")
+
+    # Initialize Redis cache
+    try:
+        from src.utils.cache.redis_cache import init_cache
+
+        logger.info("Initializing Redis cache client...")
+        await init_cache()
+        logger.info("Redis cache client initialized")
+
+    except Exception as e:
+        logger.warning(f"Redis cache initialization failed: {e}")
+        logger.warning("Server will continue without caching")
+
+    # Pre-build market calendars so session lookups never build on a request path
+    try:
+        from src.market_protocol.calendars import prebuild_calendars
+
+        built = await asyncio.to_thread(prebuild_calendars)
+        logger.info(f"Market calendars pre-built: {built}")
+    except Exception as e:
+        logger.warning(f"Market calendar pre-build failed: {e}")
+
+    # Start BackgroundTaskManager cleanup task
+    try:
+        manager = BackgroundTaskManager.get_instance()
+        await manager.start_cleanup_task()
+    except Exception as e:
+        logger.warning(f"Failed to start BackgroundTaskManager cleanup task: {e}")
+
+    # Initialize PTC Agent configuration and session service
+    try:
+        from ptc_agent.config import load_from_files, ConfigContext
+
+        logger.info("Loading PTC Agent configuration...")
+        agent_config = await load_from_files(context=ConfigContext.SDK)
+        agent_config.validate_api_keys()
+        logger.info("PTC Agent configuration loaded successfully")
+
+        # Connect once, freeze, install as the process-global registry so every
+        # Session borrows the same tool snapshot instead of spawning its own
+        # MCP cohort. Failures here are non-fatal: Sessions fall back to a
+        # per-instance registry.
+        from ptc_agent.core.mcp_registry import (
+            MCPRegistry,
+            set_global_registry,
+        )
+
+        mcp_registry = None
+        try:
+            core_config = agent_config.to_core_config()
+            mcp_registry = MCPRegistry(core_config)
+            await mcp_registry.connect_all()
+            await mcp_registry.freeze()
+            set_global_registry(mcp_registry)
+            logger.info(
+                "Global MCP registry frozen at startup (servers=%d)",
+                len(mcp_registry.connectors),
+            )
+        except Exception as exc:
+            # Tear down any subprocesses connect_all already spawned, regardless
+            # of how far freeze() got. ``disconnect_all`` short-circuits when
+            # _frozen=True, so use the force variant here to avoid leaks if the
+            # exception fired between freeze setting _frozen and the install.
+            if mcp_registry is not None:
+                try:
+                    await mcp_registry._force_disconnect_all()
+                except Exception:
+                    pass
+            logger.warning(
+                "Failed to install global MCP registry "
+                "(error_type=%s); sessions will fall back to per-instance "
+                "registries.",
+                type(exc).__name__,
+            )
+
+        # Initialize generic one-shot LLM call wrapper. Constructed once so
+        # every server-side utility LLM call (memo metadata, thread titles,
+        # follow-up suggestions, etc.) shares a single BYOK/OAuth-aware entry
+        # point.
+        from src.server.services.llm_service import LLMService
+
+        llm_service = LLMService(agent_config=agent_config, logger=logger)
+        logger.info("LLMService initialized")
+
+        # Initialize session service
+        # Derive idle timeout from Daytona auto-stop so the server cleans up
+        # *before* Daytona kills the sandbox (10-min buffer, 5-min floor).
+        daytona_auto_stop = agent_config.daytona.auto_stop_interval  # seconds
+        server_idle_timeout = max(daytona_auto_stop - 600, 300)
+
+        from src.server.services.session_manager import SessionService
+
+        session_service = SessionService.get_instance(
+            config=agent_config,
+            idle_timeout=server_idle_timeout,
+            cleanup_interval=300,  # 5 minutes
+        )
+        await session_service.start_cleanup_task()
+        logger.info("PTC Session Service initialized")
+
+        # Initialize workspace manager
+        from src.server.services.workspace_manager import WorkspaceManager
+
+        workspace_manager = WorkspaceManager.get_instance(
+            config=agent_config,
+            idle_timeout=server_idle_timeout,
+            cleanup_interval=300,  # 5 minutes
+        )
+        await workspace_manager.start_cleanup_task()
+        logger.info("Workspace Manager initialized")
+
+        # Initialize PTC Agent checkpointer for state persistence
+        from src.server.utils.checkpointer import (
+            get_checkpointer,
+            open_checkpointer_pool,
+            get_store,
+            setup_store,
+        )
+
+        checkpointer = get_checkpointer(
+            memory_type=os.getenv("MEMORY_DB_TYPE", "postgres"),
+            db_host=os.getenv("DB_HOST", "localhost"),
+            db_port=os.getenv("DB_PORT", "5432"),
+            db_name=os.getenv("DB_NAME", "postgres"),
+            db_user=os.getenv("DB_USER", "postgres"),
+            db_password=os.getenv("DB_PASSWORD", "postgres"),
+        )
+        await open_checkpointer_pool(checkpointer)
+        # Validate checkpointer pool is ready with a health check
+        if checkpointer and hasattr(checkpointer, "conn"):
+            pool = checkpointer.conn
+            async with pool.connection() as conn:
+                await conn.execute("SELECT 1")
+        logger.info("PTC Agent checkpointer initialized")
+
+        # Initialize LangGraph Store (shares pool with checkpointer)
+        try:
+            store = get_store(checkpointer)
+            if store:
+                await setup_store(store)
+                logger.info("LangGraph Store initialized")
+        except Exception as e:
+            logger.warning(f"LangGraph Store setup failed: {e}")
+            logger.warning("Offloaded ID dedup will use in-memory fallback")
+            store = None
+
+    except FileNotFoundError as e:
+        logger.warning(f"PTC Agent config not found: {e}")
+        logger.warning("PTC Agent endpoints will not be available")
+    except Exception as e:
+        logger.warning(f"Failed to initialize PTC Agent: {e}")
+        logger.warning("PTC Agent endpoints may not work correctly")
+
+    # Resume persisted historical-label work after an interrupted backend task.
+    try:
+        from src.server.database import historical_direction_labels
+        from src.server.services.historical_direction_label_service import (
+            HistoricalDirectionLabelService,
+        )
+
+        active_label_runs = await historical_direction_labels.recover_active_runs()
+        for run_id in active_label_runs:
+            asyncio.create_task(
+                HistoricalDirectionLabelService().run(run_id),
+                name=f"historical-direction-label-{run_id}",
+            )
+        if active_label_runs:
+            logger.info("Resumed historical label runs: %s", active_label_runs)
+    except Exception as e:
+        logger.warning(f"Failed to resume historical label runs: {e}")
+
+    # Start MarketDataFeed (shared upstream WS to ginlix-data)
+    try:
+        from src.server.services.market_data_feed import DEFAULT_WS_FEEDS, MarketDataFeed
+
+        for market, interval, tier in DEFAULT_WS_FEEDS:
+            ws = MarketDataFeed.get_instance(market, interval, tier)
+            await ws.start()
+        logger.info("MarketDataFeed instances started")
+    except Exception as e:
+        logger.warning(f"Failed to start MarketDataFeed: {e}")
+
+    # Preserve low-frequency global market snapshots in the local A-share database.
+    try:
+        from src.server.services.global_index_snapshot_service import GlobalIndexSnapshotService
+
+        global_index_snapshots = GlobalIndexSnapshotService.get_instance()
+        await global_index_snapshots.start()
+        from src.server.services.global_market_debate_service import GlobalMarketDebateService
+
+        await GlobalMarketDebateService().ensure_schema()
+        logger.info("GlobalIndexSnapshotService started")
+    except Exception as e:
+        logger.warning(f"Failed to start GlobalIndexSnapshotService: {e}")
+
+    # Keep dashboard index cards served from Redis rather than browser-side provider calls.
+    try:
+        from src.server.services.dashboard_index_cache_service import DashboardIndexCacheService
+
+        await DashboardIndexCacheService.get_instance().start()
+        logger.info("DashboardIndexCacheService started")
+    except Exception as e:
+        logger.warning(f"Failed to start DashboardIndexCacheService: {e}")
+
+    # Start AutomationScheduler (polling loop for time-based triggers)
+    try:
+        from src.server.services.automation_scheduler import AutomationScheduler
+
+        automation_scheduler = AutomationScheduler.get_instance()
+        await automation_scheduler.start()
+        logger.info("AutomationScheduler started")
+    except Exception as e:
+        logger.warning(f"Failed to start AutomationScheduler: {e}")
+        logger.warning("Scheduled automations will not run")
+
+    # Start PriceMonitorService (real-time price condition triggers)
+    try:
+        from src.server.services.price_monitor import PriceMonitorService
+
+        price_monitor = PriceMonitorService.get_instance()
+        await price_monitor.start()
+        logger.info("PriceMonitorService started")
+    except Exception as e:
+        logger.warning(f"Failed to start PriceMonitorService: {e}")
+        logger.warning("Price-triggered automations will not run")
+
+    # Start MarketInsightService (schedule-based market news gathering)
+    try:
+        from src.server.services.insight_service import InsightService
+
+        insight_service_inst = InsightService.get_instance()
+        await insight_service_inst.start()
+    except Exception as e:
+        logger.warning(f"Failed to start MarketInsightService: {e}")
+
+    # Start NewsRefreshService (delta-poll global news feeds keep-warm)
+    try:
+        from src.server.services.news_refresh_service import NewsRefreshService
+
+        news_refresh = NewsRefreshService.get_instance()
+        await news_refresh.start()
+    except Exception as e:
+        logger.warning(f"Failed to start NewsRefreshService: {e}")
+
+    # Start system-owned upstream news ingestion for the local warehouse read
+    # by the Dashboard's market-news source.
+    try:
+        from src.server.services.news_ingestion_service import NewsIngestionService
+
+        news_ingestion = NewsIngestionService.get_instance()
+        await news_ingestion.start()
+    except Exception as e:
+        logger.warning(f"Failed to start NewsIngestionService: {e}")
+
+    # Start the system-owned A-share warehouse sync only when the internal
+    # A-share database connection is configured.
+    try:
+        from src.server.services.ashare_data_sync_service import AshareDataSyncService
+
+        ashare_sync = AshareDataSyncService.get_instance()
+        await ashare_sync.start()
+    except Exception as e:
+        logger.warning(f"Failed to start AshareDataSyncService: {e}")
+
+    # Start ProvenanceGCService (daily mark-sweep of orphaned result bodies)
+    try:
+        from src.server.services.provenance_gc import ProvenanceGCService
+
+        provenance_gc = ProvenanceGCService.get_instance()
+        await provenance_gc.start()
+        logger.info("ProvenanceGCService started")
+    except Exception as e:
+        logger.warning(f"Failed to start ProvenanceGCService: {e}")
+
+    yield  # Server is running
+
+    # Shutdown
+    logger.info("Application shutdown started...")
+
+    # 0.1. Shutdown ProvenanceGCService
+    try:
+        from src.server.services.provenance_gc import ProvenanceGCService
+
+        await ProvenanceGCService.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error shutting down ProvenanceGCService: {e}")
+
+    # 0.2. Shutdown NewsRefreshService
+    try:
+        from src.server.services.news_refresh_service import NewsRefreshService
+
+        await NewsRefreshService.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error shutting down NewsRefreshService: {e}")
+
+    # 0.22. Stop the upstream news ingestion before closing database pools.
+    try:
+        from src.server.services.news_ingestion_service import NewsIngestionService
+
+        await NewsIngestionService.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error shutting down NewsIngestionService: {e}")
+
+    # 0.25. Stop the system-owned A-share warehouse sync before database pools.
+    try:
+        from src.server.services.ashare_data_sync_service import AshareDataSyncService
+
+        await AshareDataSyncService.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error shutting down AshareDataSyncService: {e}")
+
+    # 0.3. Shutdown MarketInsightService
+    try:
+        from src.server.services.insight_service import InsightService
+
+        insight_svc = InsightService.get_instance()
+        await insight_svc.shutdown()
+    except Exception as e:
+        logger.warning(f"Error shutting down MarketInsightService: {e}")
+
+    # 0.5. Shutdown PriceMonitorService (before scheduler so executions can drain)
+    try:
+        from src.server.services.price_monitor import PriceMonitorService
+
+        price_mon = PriceMonitorService.get_instance()
+        await price_mon.stop()
+    except Exception as e:
+        logger.warning(f"Error shutting down PriceMonitorService: {e}")
+
+    # 1. Shutdown AutomationScheduler
+    try:
+        from src.server.services.automation_scheduler import AutomationScheduler
+
+        scheduler = AutomationScheduler.get_instance()
+        await scheduler.shutdown()
+    except Exception as e:
+        logger.warning(f"Error shutting down AutomationScheduler: {e}")
+
+    # 1.5. Shutdown MarketDataFeed
+    try:
+        from src.server.services.market_data_feed import MarketDataFeed
+
+        for ws in MarketDataFeed.all_instances():
+            await ws.stop()
+    except Exception as e:
+        logger.warning(f"Error shutting down MarketDataFeed: {e}")
+
+    # 1.6. Shutdown global-index snapshot scheduler
+    try:
+        from src.server.services.global_index_snapshot_service import GlobalIndexSnapshotService
+
+        await GlobalIndexSnapshotService.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error shutting down GlobalIndexSnapshotService: {e}")
+
+    # 1.7. Stop the dashboard index cache refresher.
+    try:
+        from src.server.services.dashboard_index_cache_service import DashboardIndexCacheService
+
+        await DashboardIndexCacheService.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error shutting down DashboardIndexCacheService: {e}")
+
+    # 2. Cancel background subagent tasks
+    try:
+        registry_store = BackgroundRegistryStore.get_instance()
+        await registry_store.cancel_all(force=True)
+    except Exception as e:
+        logger.warning(f"Error cancelling background subagent tasks: {e}")
+
+    # 3. Shutdown Workspace Manager (stop cleanup task, clear cache)
+    if workspace_manager is not None:
+        try:
+            # Drain in-flight warm tasks first so a task cancelled mid-Phase-2
+            # reverts its 'starting' row to 'stopped' (CancelledError revert)
+            # instead of being torn down abruptly and left wedged.
+            from src.server.app.workspaces import drain_warm_tasks
+
+            await drain_warm_tasks()
+        except Exception as e:
+            logger.warning(f"Error draining warm tasks: {e}")
+        try:
+            from src.server.services.workspace_status_pubsub import (
+                close_status_pubsub_pool,
+            )
+
+            await close_status_pubsub_pool()
+        except Exception as e:
+            logger.warning(f"Error closing status pubsub pool: {e}")
+        try:
+            logger.info("Shutting down Workspace Manager...")
+            await workspace_manager.shutdown()
+            logger.info("Workspace Manager shutdown complete")
+        except Exception as e:
+            logger.warning(f"Error during Workspace Manager shutdown: {e}")
+
+    # 4. Shutdown PTC Session Service (stop sandboxes)
+    if session_service is not None:
+        try:
+            logger.info("Shutting down PTC Session Service...")
+            await session_service.shutdown()
+            logger.info("PTC Session Service shutdown complete")
+        except Exception as e:
+            logger.warning(f"Error during PTC Session Service shutdown: {e}")
+
+    # 4.5. Drop the global MCP registry reference (frozen snapshot — no
+    # subprocesses to terminate). Hygiene only.
+    try:
+        from ptc_agent.core.mcp_registry import clear_global_registry
+
+        clear_global_registry()
+    except Exception as e:
+        logger.debug(f"Error clearing global MCP registry: {e}")
+
+    # 5. Close PTC Agent checkpointer pool
+    if checkpointer is not None:
+        try:
+            from src.server.utils.checkpointer import close_checkpointer_pool
+
+            logger.info("Closing PTC Agent checkpointer pool...")
+            await close_checkpointer_pool(checkpointer)
+            logger.info("PTC Agent checkpointer pool closed")
+        except Exception as e:
+            logger.warning(f"Error closing PTC Agent checkpointer pool: {e}")
+
+    # 6. Gracefully shutdown background workflows
+    try:
+        manager = BackgroundTaskManager.get_instance()
+        await manager.shutdown()  # Uses shutdown_timeout from config.yaml
+    except Exception as e:
+        logger.error(f"Error during BackgroundTaskManager shutdown: {e}")
+
+    # 7. Close database pools
+    try:
+        from src.server.database.conversation import get_or_create_pool
+
+        conv_pool = get_or_create_pool()
+        if not conv_pool.closed:
+            logger.info("Closing conversation database pool...")
+            await conv_pool.close()
+            logger.info("Conversation database pool closed successfully")
+    except Exception as e:
+        logger.warning(f"Error closing conversation database pool: {e}")
+
+    # 8. Close Redis cache connection
+    try:
+        from src.utils.cache.redis_cache import close_cache
+
+        logger.info("Closing Redis cache client...")
+        await close_cache()
+        logger.info("Redis cache client closed")
+    except Exception as e:
+        logger.warning(f"Error closing Redis cache: {e}")
+
+    # 9. Close usage-limits HTTP client
+    try:
+        from src.server.dependencies.usage_limits import close_http_client
+
+        await close_http_client()
+        logger.info("Usage limits HTTP client closed")
+    except Exception as e:
+        logger.warning(f"Error closing usage limits HTTP client: {e}")
+
+    # 9.5. Close the PDF render browser singleton (headless Chromium), if one
+    # was launched to serve ?format=pdf. No-op when the pdf extra is unused.
+    try:
+        from src.server.services.pdf_render import close_browser
+
+        await close_browser()
+    except Exception as e:
+        logger.warning(f"Error closing PDF render browser: {e}")
+
+    # 10. Flush + shut down OTel providers last, so spans/metrics emitted by
+    # the earlier shutdown steps reach the collector before the daemon threads
+    # exit. No-op when OTel is disabled. Run on a worker thread because
+    # BatchSpanProcessor.force_flush() is synchronous and can block up to its
+    # default 30s timeout — we must not stall the event loop here.
+    try:
+        await asyncio.to_thread(shutdown_otel_runtime)
+    except Exception as e:
+        logger.warning(f"Error shutting down OTel runtime: {e}")
+
+    logger.info("Application shutdown complete")
+
+
+# ============================================================================
+# FastAPI App Initialization and Middleware Setup
+# ============================================================================
+app = FastAPI(
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+# Per-app FastAPI instrumentation. The global ``FastAPIInstrumentor().instrument()``
+# called in ``init_otel()`` only patches the class — instances constructed inside a
+# uvicorn ``--reload`` worker can race against that patching depending on import
+# order. Explicit per-app instrumentation here closes the gap with a known-good app.
+if _otel_enabled:
+    try:
+        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+        FastAPIInstrumentor.instrument_app(app)
+    except Exception as _otel_exc:  # noqa: BLE001
+        logger.warning("FastAPIInstrumentor.instrument_app failed: %s", _otel_exc)
+
+
+class RequestIDMiddleware:
+    """Add request ID for tracing without using BaseHTTPMiddleware"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        # Let OPTIONS requests pass through immediately for CORS preflight
+        if scope.get("method") == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+
+        trace_id = str(uuid4())
+        scope["state"] = {"trace_id": trace_id}
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"x-trace-id", trace_id.encode()))
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+class MalformedIdDiagnosticMiddleware:
+    """TEMP (malformed-id-diag): log non-UUID workspace/thread ids with their Referer.
+
+    Pairs with the ``db_get_workspace`` UUID guard. When a file/dir name from the
+    SPA file tree reaches a workspace_id/thread_id slot the request now 404s
+    cleanly; this records the bad value, route, and Referer/User-Agent so the
+    next real prod occurrence names the SPA page that built it. Remove (with
+    ``find_malformed_route_ids``) once the frontend writer is identified.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("method") != "OPTIONS":
+            try:
+                findings = find_malformed_route_ids(
+                    scope.get("path", ""), scope.get("query_string", b"")
+                )
+                if findings:
+                    headers = {
+                        k.decode("latin-1").lower(): v.decode("latin-1")
+                        for k, v in scope.get("headers", [])
+                    }
+                    # %r on every user-controlled field so repr() escapes any
+                    # embedded CR/LF (the ASGI path is percent-decoded, so a
+                    # %0a in the URL would otherwise forge a log line); length
+                    # caps bound the log volume an attacker can spam.
+                    path = scope.get("path", "")[:512]
+                    referer = headers.get("referer", "")[:256]
+                    user_id = headers.get("x-user-id", "")[:128]
+                    ua = headers.get("user-agent", "")[:256]
+                    for slot, value in findings:
+                        logger.warning(
+                            "[malformed-id-diag] %s=%r path=%r "
+                            "referer=%r user_id=%r ua=%r",
+                            slot,
+                            value[:256],
+                            path,
+                            referer,
+                            user_id,
+                            ua,
+                        )
+            except Exception:  # noqa: BLE001 — diagnostics must never break a request
+                pass
+        await self.app(scope, receive, send)
+
+
+# Register GZip compression middleware (compresses JSON responses >= 1KB)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+# TEMP (malformed-id-diag): log malformed workspace/thread ids + Referer so the next
+# real prod occurrence names the SPA route that built the bad request.
+# To remove (once the frontend writer is identified): delete this call, the
+# MalformedIdDiagnosticMiddleware class above, the setup.py import of
+# find_malformed_route_ids, then find_malformed_route_ids + its module
+# constants in src/server/utils/api.py and the test file
+# tests/unit/server/utils/test_malformed_route_ids.py. Every site is tagged
+# `malformed-id-diag` — `grep -rn malformed-id-diag src tests` lists them all.
+app.add_middleware(MalformedIdDiagnosticMiddleware)
+
+# Register request ID middleware (will be executed after CORS)
+# Note: In FastAPI, middleware is executed in reverse order (last added = first executed)
+# So we add RequestIDMiddleware first, then CORS, so CORS executes first
+app.add_middleware(RequestIDMiddleware)
+
+# Add CORS middleware LAST (will be executed FIRST)
+# This ensures CORS headers are properly set for all requests including OPTIONS preflight
+# Allowed origins loaded from config.yaml
+allowed_origins = get_allowed_origins()
+
+logger.info(f"Allowed origins: {allowed_origins}")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,  # Restrict to specific origins
+    allow_credentials=True,
+    allow_methods=[
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "OPTIONS",
+    ],  # Use the configured list of methods
+    allow_headers=["*"],  # Now allow all headers, but can be restricted further
+)
+
+
+# ============================================================================
+# Router Registration
+# ============================================================================
+# Import routers
+from src.server.app.threads import router as threads_router
+from src.server.app.sessions import router as sessions_router
+from src.server.app.cache import router as cache_router
+from src.server.app.utilities import health_router
+from src.server.app.workspaces import router as workspaces_router
+from src.server.app.workspace_files import router as workspace_files_router
+from src.server.app.workspace_files import wsfiles_router
+from src.server.app.workspace_sandbox import router as workspace_sandbox_router
+from src.server.app.chart_annotations import router as chart_annotations_router
+from src.server.app.workspace_sandbox import preview_redirect_router
+from src.server.app.market_data import router as market_data_router
+from src.server.app.bars import router as bars_router
+from src.server.app.users import router as users_router
+from src.server.app.features import router as features_router
+from src.server.app.watchlist import router as watchlist_router
+from src.server.app.portfolio import router as portfolio_router
+from src.server.app.news import router as news_router
+from src.server.app.calendar import router as calendar_router
+from src.server.app.sec_proxy import router as sec_proxy_router
+from src.server.app.api_keys import router as api_keys_router
+from src.server.app.automations import router as automations_router
+from src.server.app.insights import router as insights_router
+from src.server.app.oauth import router as oauth_router
+from src.server.app.public import router as public_router
+from src.server.app.skills import router as skills_router
+from src.server.app.vault import router as vault_router
+from src.server.app.memo import router as memo_router
+from src.server.app.memory import router as memory_router
+from src.server.app.mcp_catalog import router as mcp_catalog_router
+from src.server.app.mcp_servers import router as mcp_servers_router
+from src.server.app.ashare_research import router as ashare_research_router
+from src.server.app.research_signal_internal import router as research_signal_internal_router
+from src.server.app.research_auth import router as research_auth_router
+from src.server.app.research_factors import router as research_factors_router
+from src.server.app.stock_selection import router as stock_selection_router
+from src.server.app.small_cap import router as small_cap_router
+from src.server.app.net_profit_gap import router as net_profit_gap_router
+from src.server.app.triple_volume import router as triple_volume_router
+
+# Conditionally import ginlix-data WS proxy (only when GINLIX_DATA_WS_URL is set)
+from src.config.settings import GINLIX_DATA_ENABLED
+
+if GINLIX_DATA_ENABLED:
+    from src.server.app.market_data_ws import router as market_data_ws_router
+
+    logger.info("ginlix-data WS proxy enabled")
+else:
+    # Register a minimal status endpoint so the frontend preflight check
+    # gets a clean 200 instead of a noisy 404.
+    from fastapi import APIRouter as _APIRouter
+
+    market_data_ws_router = _APIRouter()
+
+    @market_data_ws_router.get("/ws/v1/market-data/status")
+    async def market_data_ws_status_disabled():
+        return {"enabled": False}
+
+    logger.info("ginlix-data WS proxy disabled (GINLIX_DATA_URL not set)")
+
+# Include all routers
+app.include_router(threads_router)  # /api/v1/threads/* - Thread CRUD, messages, control
+app.include_router(sessions_router)  # /api/v1/sessions - Active session stats
+app.include_router(workspaces_router)  # /api/v1/workspaces/* - Workspace CRUD
+app.include_router(
+    workspace_files_router
+)  # /api/v1/workspaces/{id}/files/* - Live file access
+app.include_router(
+    workspace_sandbox_router
+)  # /api/v1/workspaces/{id}/sandbox/* - Sandbox stats & packages
+app.include_router(
+    chart_annotations_router
+)  # /api/v1/workspaces/{id}/chart-annotations - Agent-drawn chart annotations
+app.include_router(cache_router)  # /api/v1/cache/* - Cache management
+app.include_router(market_data_router)  # /api/v1/market-data/* - Market data proxy
+app.include_router(bars_router)  # /api/v1/market-data/bars/* - Protocol-native progressive bars
+app.include_router(users_router)  # /api/v1/users/* - User management
+app.include_router(features_router)  # /api/v1/features/* - Feature flags (per-user resolved)
+app.include_router(
+    watchlist_router
+)  # /api/v1/users/me/watchlist/* - Watchlist management
+app.include_router(
+    portfolio_router
+)  # /api/v1/users/me/portfolio/* - Portfolio management
+app.include_router(news_router)  # /api/v1/news - News feed (general + ticker-filtered)
+app.include_router(ashare_research_router)  # /api/v1/ashare-research/* - Local A-share research
+app.include_router(research_signal_internal_router)  # /internal/v1/signal-datasets/* - Backtest signal delivery
+app.include_router(research_auth_router)  # /research/auth/callback - Backtest SSO callback
+app.include_router(research_factors_router)  # /api/v1/ashare-research/signal-assets/factor-imports
+app.include_router(stock_selection_router)  # /api/v1/stock-selection/* - Persisted trend snapshots
+app.include_router(small_cap_router)  # /api/v1/small-cap/* - Independent small-cap research
+app.include_router(net_profit_gap_router)  # /api/v1/net-profit-gap/* - Earnings gap research
+app.include_router(triple_volume_router)  # /api/v1/triple-volume/* - Recent triple-volume candidates
+app.include_router(calendar_router)  # /api/v1/calendar/* - Economic & earnings calendars
+app.include_router(sec_proxy_router)  # /api/v1/sec-proxy/* - SEC EDGAR document proxy
+app.include_router(
+    api_keys_router
+)  # /api/v1/users/me/api-keys + /api/v1/models - BYOK & model config
+app.include_router(
+    automations_router
+)  # /api/v1/automations/* - Scheduled automation triggers
+app.include_router(insights_router)  # /api/v1/insights/* - AI market insights
+app.include_router(oauth_router)  # /api/v1/oauth/* - OAuth provider connections (Codex)
+app.include_router(
+    public_router
+)  # /api/v1/public/* - Public shared thread access (no auth)
+app.include_router(skills_router)  # /api/v1/skills - Available agent skills
+app.include_router(
+    vault_router
+)  # /api/v1/workspaces/{id}/vault/secrets - Per-workspace secret storage
+app.include_router(
+    memory_router
+)  # /api/v1/memory/* - Read agent long-term memory (user + workspace tiers)
+app.include_router(
+    memo_router
+)  # /api/v1/memo/* - User-managed document memos (upload, read, write, delete, download)
+app.include_router(
+    mcp_catalog_router
+)  # /api/v1/mcp/servers - User-level MCP server catalog (templates)
+app.include_router(
+    mcp_servers_router
+)  # /api/v1/workspaces/{id}/mcp/servers - Per-workspace MCP server config
+app.include_router(health_router)  # /health - Health check
+app.include_router(
+    preview_redirect_router
+)  # /api/v1/preview/{workspace_id}/{port} - Unauthenticated preview URL redirect
+app.include_router(
+    wsfiles_router
+)  # /api/v1/wsfiles/{workspace_id}/{path} - Unauthenticated path-style file serving
+
+app.include_router(
+    market_data_ws_router
+)  # /ws/v1/market-data/* - Real-time WS proxy (or just status endpoint when disabled)
